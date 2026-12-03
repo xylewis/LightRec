@@ -58,12 +58,12 @@ def capture_audio(encoder: subprocess.Popen, stop: threading.Event, started: thr
             loopback = sc.get_microphone(id=speaker.name, include_loopback=True)
             if loopback is None:
                 raise RuntimeError("无法打开默认扬声器的系统声音回环输入。")
-            recorders.append(loopback)
+            recorders.append((loopback, "电脑声音回环"))
         if source in ("麦克风", "电脑声音 + 麦克风"):
             microphone = sc.default_microphone()
             if microphone is None:
                 raise RuntimeError("Windows 没有默认麦克风设备。")
-            recorders.append(microphone)
+            recorders.append((microphone, "麦克风"))
         if not recorders:
             raise RuntimeError("请先选择电脑声音、麦克风或两者作为声音来源。")
         if encoder.stdin is None:
@@ -73,7 +73,7 @@ def capture_audio(encoder: subprocess.Popen, stop: threading.Event, started: thr
         ready: queue.Queue[Exception | None] = queue.Queue()
         reader_threads = []
 
-        def read_source(device, output: queue.Queue) -> None:
+        def read_source(device, output: queue.Queue, label: str) -> None:
             initialized = False
             reader_com_initialized = False
             try:
@@ -91,14 +91,14 @@ def capture_audio(encoder: subprocess.Popen, stop: threading.Event, started: thr
                                 continue
             except Exception as exc:
                 if not initialized:
-                    ready.put(exc)
+                    ready.put(RuntimeError(f"{label}采集失败：{exc}"))
                 else:
-                    errors.put(str(exc))
+                    errors.put(f"{label}采集失败：{exc}")
             finally:
                 uninitialize_audio_com(reader_com_initialized)
 
-        for device, output in zip(recorders, chunks):
-            reader = threading.Thread(target=read_source, args=(device, output), daemon=True)
+        for (device, label), output in zip(recorders, chunks):
+            reader = threading.Thread(target=read_source, args=(device, output, label), daemon=True)
             reader.start()
             reader_threads.append(reader)
         for _ in recorders:

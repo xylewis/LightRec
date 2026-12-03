@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import os
 import queue
 import shutil
 import subprocess
@@ -84,6 +85,7 @@ class RecordingSession:
         self.capture_idx = 0
         self.audio_active = False
         self.audio_runtime_error: str | None = None
+        self.audio_was_muxed = False
         self.stopping = False
         self.finalizing = False
         self.unexpected_exit = False
@@ -108,6 +110,7 @@ class RecordingSession:
         self.audio_clock[0] = None
         self.audio_active = options.audio_enabled
         self.audio_runtime_error = None
+        self.audio_was_muxed = False
         self.stopping = False
         self.finalizing = False
         self.unexpected_exit = False
@@ -206,6 +209,7 @@ class RecordingSession:
         self.stop_reason = reason
         self._log_event("停止请求", reason)
         self.on_stop_signal(True)
+        self.root.after(0, lambda: self.on_status("正在保存录制文件…大文件可能需要几分钟，期间请保持程序运行"))
         try:
             if self.process.stdin:
                 self.process.stdin.write(b"q\n")
@@ -566,17 +570,14 @@ class RecordingSession:
         self._wait_or_kill(proc, timeout=20)
         self._stop_audio_encoder()
         self._log_event("进程收尾", f"视频退出码={proc.returncode}; 音频退出码={self.audio_process.returncode if self.audio_process else '未启动'}; 已录制={self._elapsed()}秒")
-        if proc.returncode == 0 and self.video_tmp and self.video_tmp.exists():
+        if self.video_tmp and self.video_tmp.exists() and self.video_tmp.stat().st_size:
             self._record_current_segment()
+        if proc.returncode != 0:
+            self.unexpected_exit = True
+            self._log_event("视频进程异常退出，尝试抢救已有片段", f"FFmpeg退出码={proc.returncode}; 原始片段仍保留直到成品写入成功")
         if self.audio_active and not self.audio_started.is_set():
             self.audio_active = False
         audio_error = self.take_audio_error()
-        if proc.returncode != 0:
-            self._log_event("保存失败", f"视频 FFmpeg 非零退出: {proc.returncode}")
-            result = RecordingResult(False, f"FFmpeg stopped with exit code {proc.returncode}.",
-                                     self.final_path, self._elapsed(), self.audio_runtime_error, "")
-            self.root.after(0, lambda: self._complete(result))
-            return
         if self.audio_active and self.audio_process and self.audio_process.returncode != 0:
             code = self.audio_process.returncode
             self.audio_runtime_error = self.audio_runtime_error or f"AAC encoding stopped (FFmpeg exit {code})."
@@ -584,16 +585,19 @@ class RecordingSession:
         if audio_error:
             self.audio_runtime_error = self.audio_runtime_error or f"Audio capture failed: {audio_error}"
             self.audio_active = False
-        if not self.audio_active and self.audio_tmp:
-            self.audio_tmp.unlink(missing_ok=True)
         try:
             self._mux_or_move()
             message = f"视频已保存：\n{self.final_path}"
             interrupted = bool(getattr(self, "unexpected_exit", False))
             if interrupted:
-                message += f"\n\n录制进程提前结束（FFmpeg 退出码 {proc.returncode}）。诊断日志：\n{self.diagnostic_path}"
+                message += f"\n\n录制进程异常结束（FFmpeg 退出码 {proc.returncode}）；已保存能恢复的视频片段。诊断日志：\n{self.diagnostic_path}"
             if self.audio_runtime_error:
-                message += f"\n\n视频已保存，但没有声音。{self.audio_runtime_error}"
+                if self.audio_was_muxed:
+                    message += f"\n\n声音采集曾中断；故障前保存的音轨已合入视频。{self.audio_runtime_error}"
+                elif self.audio_tmp and self.audio_tmp.exists() and self.audio_tmp.stat().st_size:
+                    message += f"\n\n视频已保存，但音轨未能合入；临时音轨保留在：\n{self.audio_tmp}\n{self.audio_runtime_error}"
+                else:
+                    message += f"\n\n视频已保存，但没有可用音轨。{self.audio_runtime_error}"
             result = RecordingResult(True, message, self.final_path, self._elapsed(),
                                      self.audio_runtime_error, self._saved_text(), interrupted)
             self._log_event("录制完成", f"结果=已保存; 时长={self._elapsed()}秒; 文件={self.final_path}")
@@ -617,7 +621,10 @@ class RecordingSession:
             video_input = ["-f", "concat", "-safe", "0", "-i", str(self.concat_path)]
         else:
             video_input = ["-i", str(segments[0])]
-        if self.audio_active and self.audio_tmp and self.audio_tmp.exists():
+        has_audio_file = bool(
+            self.audio_tmp and self.audio_tmp.exists() and self.audio_tmp.stat().st_size > 0
+        )
+        if has_audio_file:
             audio_start = self.audio_clock[0]
             video_start = self.started_at
             offset = (video_start or time.perf_counter()) - (audio_start or time.perf_counter())
@@ -627,31 +634,66 @@ class RecordingSession:
                 args.extend(("-ss", f"{offset:.6f}"))
             elif offset < 0:
                 args.extend(("-itsoffset", f"{-offset:.6f}"))
+            audio_output = self._assembly_path("audio")
             args.extend(("-i", str(self.audio_tmp), "-map", "0:v:0", "-map", "1:a:0",
-                         "-c", "copy", "-shortest", "-movflags", "+faststart", str(self.final_path)))
-            with open(self.log_path, "ab") as log:
-                done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=log, timeout=90,
-                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if done.returncode:
-                raise RuntimeError(f"FFmpeg mux failed (exit {done.returncode}). Logs: {self.log_path}, {self.audio_log_path}")
-            self.audio_tmp.unlink(missing_ok=True)
+                         "-c", "copy", str(audio_output)))
+            try:
+                self._run_assembly(args, audio_output, "音画合并")
+                self.audio_was_muxed = True
+                self.audio_tmp.unlink(missing_ok=True)
+            except Exception as exc:
+                self.audio_runtime_error = self.audio_runtime_error or f"Audio mux failed: {exc}"
+                self._log_event("音轨合并失败，改为先保存视频", f"{exc}; 临时音轨保留={self.audio_tmp}")
+                self._finalize_video_only(video_input)
         else:
-            args = [self.options.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-                    *video_input, "-map", "0:v:0", "-c", "copy",
-                    "-movflags", "+faststart", str(self.final_path)]
-            with open(self.log_path, "ab") as log:
-                done = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=log, timeout=90,
-                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if done.returncode:
-                raise RuntimeError(f"FFmpeg finalize failed (exit {done.returncode}). Log: {self.log_path}")
+            self._finalize_video_only(video_input)
         for segment in segments:
             segment.unlink(missing_ok=True)
         if self.concat_path:
             self.concat_path.unlink(missing_ok=True)
         if self.lock_image_path:
             self.lock_image_path.unlink(missing_ok=True)
+
+    def _assembly_path(self, kind: str) -> Path:
+        assert self.final_path
+        stamp = time.time_ns()
+        return self.final_path.with_name(f".{self.final_path.stem}.assembling-{kind}-{stamp}.mp4")
+
+    def _run_assembly(self, args: list[str], output: Path, label: str) -> None:
+        assert self.log_path
+        started = time.monotonic()
+        self._log_event("文件封装开始", f"类型={label}; 输出临时文件={output}; 输入参数={subprocess.list2cmdline(args)}")
+        try:
+            with open(self.log_path, "ab") as log:
+                done = subprocess.run(
+                    args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=log, timeout=None,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            if done.returncode:
+                raise RuntimeError(f"FFmpeg {label}失败（退出码 {done.returncode}）")
+            if not output.exists() or output.stat().st_size == 0:
+                raise RuntimeError(f"FFmpeg {label}没有生成有效输出文件")
+            assert self.final_path
+            os.replace(output, self.final_path)
+            self._log_event("文件封装完成", f"类型={label}; 用时={int(time.monotonic() - started)}秒; 成品大小={self.final_path.stat().st_size}字节; 文件={self.final_path}")
+        except Exception as exc:
+            self._log_event("文件封装失败", f"类型={label}; 用时={int(time.monotonic() - started)}秒; 错误={exc}; 原始片段保留")
+            output.unlink(missing_ok=True)
+            raise
+
+    def _finalize_video_only(self, video_input: list[str]) -> None:
+        assert self.options and self.final_path
+        if (len(self.video_segments or [self.video_tmp]) == 1
+                and self.process is not None and self.process.returncode == 0):
+            segment = (self.video_segments or [self.video_tmp])[0]
+            if segment and segment.exists() and segment.stat().st_size:
+                os.replace(segment, self.final_path)
+                return
+        output = self._assembly_path("video")
+        args = [self.options.ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+                *video_input, "-map", "0:v:0", "-c", "copy", str(output)]
+        self._run_assembly(args, output, "视频封装")
 
     def _elapsed(self) -> int:
         return int(time.perf_counter() - self.started_at) if self.started_at else 0
